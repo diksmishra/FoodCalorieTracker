@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
-import { GoogleGenerativeAI } from '@google/generative-ai'
+import { GoogleGenAI } from '@google/genai'
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!)
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! })
 
 const NUTRITION_PROMPT = `You are a certified nutritionist with deep expertise in Indian and Western cuisine.
 Identify each food item and estimate its nutritional content based on visible portion sizes.
@@ -57,32 +57,31 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json()
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-1.5-flash',
-      systemInstruction: NUTRITION_PROMPT,
-    })
-
-    let result
+    let contents
 
     if (body.image && body.mimeType) {
-      // Image scan mode
-      result = await model.generateContent([
-        {
-          inlineData: {
-            data: body.image,        // base64 string (no data: prefix)
-            mimeType: body.mimeType, // e.g. 'image/jpeg'
-          },
-        },
-        'Identify all food items visible in this image and calculate their nutritional content. Estimate portion sizes from the image.',
-      ])
+      // Image scan mode — multimodal
+      contents = [
+        { inlineData: { mimeType: body.mimeType, data: body.image } },
+        { text: 'Identify all food items visible in this image and calculate their nutritional content. Estimate portion sizes from the image.' },
+      ]
     } else if (body.description && typeof body.description === 'string') {
       // Text mode
-      result = await model.generateContent(`Calculate macros for: ${body.description}`)
+      contents = `Calculate macros for: ${body.description}`
     } else {
       return NextResponse.json({ error: 'Provide either description or image' }, { status: 400 })
     }
 
-    const raw = result.response.text().trim()
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.0-flash',
+      contents,
+      config: {
+        systemInstruction: NUTRITION_PROMPT,
+        temperature: 0.2,
+      },
+    })
+
+    const raw = response.text?.trim() ?? ''
     const parsed = roundParsed(extractJSON(raw))
     return NextResponse.json(parsed)
   } catch (error) {
