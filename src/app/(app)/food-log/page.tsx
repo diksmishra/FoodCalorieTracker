@@ -95,11 +95,12 @@ export default function FoodLogPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-      if (!res.ok) throw new Error('Failed to parse food')
-      const data: ParseFoodResponse = await res.json()
-      setParsed(data)
-    } catch {
-      setError('Could not analyse food. Try again or check your Gemini API key in Vercel settings.')
+      const json = await res.json()
+      if (!res.ok) throw new Error(json.detail || json.error || `HTTP ${res.status}`)
+      setParsed(json as ParseFoodResponse)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setError(`Could not analyse food: ${msg}`)
     } finally {
       setLoading(false)
     }
