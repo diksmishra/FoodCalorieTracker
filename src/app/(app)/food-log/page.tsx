@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Card, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -25,6 +25,9 @@ export default function FoodLogPage() {
   const [userId, setUserId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [deleteId, setDeleteId] = useState<string | null>(null)
+  const [imagePreview, setImagePreview] = useState<string | null>(null)
+  const [imageData, setImageData] = useState<{ base64: string; mimeType: string } | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   const loadLogs = useCallback(async (uid: string) => {
     const supabase = createClient()
@@ -49,22 +52,54 @@ export default function FoodLogPage() {
     init()
   }, [loadLogs])
 
-  async function handleParse() {
-    if (!input.trim()) return
+  function handleImageSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (!file) return
+
+    const reader = new FileReader()
+    reader.onload = (ev) => {
+      const dataUrl = ev.target?.result as string
+      setImagePreview(dataUrl)
+      // Strip "data:image/jpeg;base64," prefix — Gemini wants raw base64
+      const [meta, base64] = dataUrl.split(',')
+      const mimeType = meta.split(':')[1].split(';')[0]
+      setImageData({ base64, mimeType })
+      setInput('')
+    }
+    reader.readAsDataURL(file)
+    // Reset so the same file can be re-selected
+    e.target.value = ''
+  }
+
+  function clearImage() {
+    setImagePreview(null)
+    setImageData(null)
+  }
+
+  async function handleAnalyse() {
+    const hasImage = !!imageData
+    const hasText = input.trim().length > 0
+    if (!hasImage && !hasText) return
+
     setLoading(true)
     setError('')
     setParsed(null)
+
     try {
+      const body = hasImage
+        ? { image: imageData!.base64, mimeType: imageData!.mimeType }
+        : { description: input }
+
       const res = await fetch('/api/parse-food', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ description: input }),
+        body: JSON.stringify(body),
       })
       if (!res.ok) throw new Error('Failed to parse food')
       const data: ParseFoodResponse = await res.json()
       setParsed(data)
     } catch {
-      setError('Could not parse food. Try again or check your OpenAI API key.')
+      setError('Could not analyse food. Try again or check your Gemini API key in Vercel settings.')
     } finally {
       setLoading(false)
     }
@@ -74,7 +109,7 @@ export default function FoodLogPage() {
     if (!parsed || !userId) return
     setSaving(true)
     const supabase = createClient()
-    const { error } = await supabase.from('food_logs').insert({
+    await supabase.from('food_logs').insert({
       user_id: userId,
       logged_at: todayISO(),
       meal_type: mealType,
@@ -84,11 +119,10 @@ export default function FoodLogPage() {
       carbs_g: parsed.total.carbs_g,
       fat_g: parsed.total.fat_g,
     })
-    if (!error) {
-      setParsed(null)
-      setInput('')
-      loadLogs(userId)
-    }
+    setParsed(null)
+    setInput('')
+    clearImage()
+    loadLogs(userId)
     setSaving(false)
   }
 
@@ -106,6 +140,7 @@ export default function FoodLogPage() {
   })).filter(g => g.items.length > 0)
 
   const dayTotal = logs.reduce((acc, l) => acc + l.calories, 0)
+  const canAnalyse = !!imageData || input.trim().length > 0
 
   return (
     <div className="space-y-5">
@@ -140,19 +175,62 @@ export default function FoodLogPage() {
           ))}
         </div>
 
-        <div className="flex gap-3">
+        {/* Image preview */}
+        {imagePreview && (
+          <div className="relative mb-3 rounded-xl overflow-hidden border border-green-200">
+            <img src={imagePreview} alt="Food to analyse" className="w-full max-h-56 object-cover" />
+            <button
+              onClick={clearImage}
+              className="absolute top-2 right-2 bg-black/50 text-white rounded-full w-7 h-7 flex items-center justify-center text-sm hover:bg-black/70 transition-colors"
+            >
+              ×
+            </button>
+            <div className="absolute bottom-2 left-2 bg-black/50 text-white text-xs px-2 py-1 rounded-full">
+              📷 Photo ready to analyse
+            </div>
+          </div>
+        )}
+
+        {/* Text input — hidden when image is selected */}
+        {!imagePreview && (
           <textarea
             value={input}
             onChange={e => setInput(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), handleParse())}
+            onKeyDown={e => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), handleAnalyse())}
             placeholder="e.g. 3 rotis, bhindi ki sabzi, 1 cup dal… or 2 eggs, toast, orange juice"
-            className="flex-1 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-900 placeholder:text-gray-400 resize-none focus:outline-green-500 min-h-[80px]"
+            className="w-full rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-900 placeholder:text-gray-400 resize-none focus:outline-green-500 min-h-[80px]"
             rows={2}
           />
-        </div>
-        <div className="flex items-center justify-between mt-3">
-          <p className="text-xs text-gray-400">Press Enter or click Analyse to get macros</p>
-          <Button onClick={handleParse} loading={loading} disabled={!input.trim()}>
+        )}
+
+        {/* Action row */}
+        <div className="flex items-center justify-between mt-3 gap-3">
+          <div className="flex items-center gap-2">
+            {/* Hidden file input — opens camera on mobile */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handleImageSelect}
+              className="hidden"
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              title="Scan food with camera"
+              className="flex items-center gap-2 px-3 py-2 rounded-xl border border-gray-200 text-gray-600 text-sm font-medium hover:bg-green-50 hover:border-green-300 hover:text-green-700 transition-colors"
+            >
+              <CameraIcon />
+              <span className="hidden sm:inline">Scan</span>
+            </button>
+
+            {/* Divider */}
+            {!imagePreview && (
+              <span className="text-xs text-gray-400">or type above</span>
+            )}
+          </div>
+
+          <Button onClick={handleAnalyse} loading={loading} disabled={!canAnalyse}>
             Analyse →
           </Button>
         </div>
@@ -212,7 +290,7 @@ export default function FoodLogPage() {
             <Button onClick={handleSave} loading={saving} className="flex-1">
               ✓ Log this meal
             </Button>
-            <Button variant="outline" onClick={() => { setParsed(null); setInput('') }}>
+            <Button variant="outline" onClick={() => { setParsed(null); clearImage(); setInput('') }}>
               Discard
             </Button>
           </div>
@@ -225,9 +303,7 @@ export default function FoodLogPage() {
           {groupedLogs.map(group => (
             <Card key={group.value}>
               <CardHeader>
-                <CardTitle>
-                  {group.emoji} {group.label}
-                </CardTitle>
+                <CardTitle>{group.emoji} {group.label}</CardTitle>
                 <span className="text-sm text-gray-400">
                   {Math.round(group.items.reduce((s, i) => s + i.calories, 0))} kcal
                 </span>
@@ -264,10 +340,19 @@ export default function FoodLogPage() {
           <Card className="text-center py-12">
             <p className="text-4xl mb-3">🍱</p>
             <p className="font-medium text-gray-700">No meals logged today</p>
-            <p className="text-sm text-gray-400 mt-1">Describe what you ate above to get started</p>
+            <p className="text-sm text-gray-400 mt-1">Type what you ate or tap the camera to scan</p>
           </Card>
         )
       )}
     </div>
+  )
+}
+
+function CameraIcon() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
+      <circle cx="12" cy="13" r="3"/>
+    </svg>
   )
 }

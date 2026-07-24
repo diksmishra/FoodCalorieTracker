@@ -3,8 +3,8 @@ import { GoogleGenerativeAI } from '@google/generative-ai'
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!)
 
-const SYSTEM_PROMPT = `You are a certified nutritionist with deep expertise in Indian and Western cuisine.
-Given a description of food eaten, identify each item and estimate its nutritional content.
+const NUTRITION_PROMPT = `You are a certified nutritionist with deep expertise in Indian and Western cuisine.
+Identify each food item and estimate its nutritional content based on visible portion sizes.
 
 Indian food reference portions:
 - 1 roti/chapati (medium, ~30g): 80 kcal, 3g protein, 15g carbs, 2g fat
@@ -27,50 +27,67 @@ Return ONLY valid JSON (no markdown, no code blocks) in this exact format:
   "description": "A brief 1-sentence summary of the meal"
 }`
 
+function roundParsed(parsed: { items: Record<string, number | string>[]; total: Record<string, number> }) {
+  parsed.items = parsed.items.map((item) => ({
+    ...item,
+    calories: Math.round(Number(item.calories)),
+    protein_g: Math.round(Number(item.protein_g) * 10) / 10,
+    carbs_g: Math.round(Number(item.carbs_g) * 10) / 10,
+    fat_g: Math.round(Number(item.fat_g) * 10) / 10,
+    fiber_g: Math.round(Number(item.fiber_g || 0) * 10) / 10,
+  }))
+  parsed.total = {
+    calories: Math.round(Number(parsed.total.calories)),
+    protein_g: Math.round(Number(parsed.total.protein_g) * 10) / 10,
+    carbs_g: Math.round(Number(parsed.total.carbs_g) * 10) / 10,
+    fat_g: Math.round(Number(parsed.total.fat_g) * 10) / 10,
+  }
+  return parsed
+}
+
+function extractJSON(raw: string) {
+  const json = raw.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '').trim()
+  return JSON.parse(json)
+}
+
 export async function POST(request: Request) {
   try {
-    const { description } = await request.json()
-
-    if (!description || typeof description !== 'string') {
-      return NextResponse.json({ error: 'Description is required' }, { status: 400 })
-    }
-
     if (!process.env.GEMINI_API_KEY) {
       return NextResponse.json({ error: 'Gemini API key not configured' }, { status: 500 })
     }
 
+    const body = await request.json()
     const model = genAI.getGenerativeModel({
       model: 'gemini-2.0-flash',
-      systemInstruction: SYSTEM_PROMPT,
+      systemInstruction: NUTRITION_PROMPT,
     })
 
-    const result = await model.generateContent(`Calculate macros for: ${description}`)
-    const raw = result.response.text().trim()
+    let result
 
-    // Strip markdown code blocks if model wraps response
-    const json = raw.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '')
-    const parsed = JSON.parse(json)
-
-    // Round all numbers
-    parsed.items = parsed.items.map((item: Record<string, number | string>) => ({
-      ...item,
-      calories: Math.round(Number(item.calories)),
-      protein_g: Math.round(Number(item.protein_g) * 10) / 10,
-      carbs_g: Math.round(Number(item.carbs_g) * 10) / 10,
-      fat_g: Math.round(Number(item.fat_g) * 10) / 10,
-      fiber_g: Math.round(Number(item.fiber_g || 0) * 10) / 10,
-    }))
-
-    parsed.total = {
-      calories: Math.round(Number(parsed.total.calories)),
-      protein_g: Math.round(Number(parsed.total.protein_g) * 10) / 10,
-      carbs_g: Math.round(Number(parsed.total.carbs_g) * 10) / 10,
-      fat_g: Math.round(Number(parsed.total.fat_g) * 10) / 10,
+    if (body.image && body.mimeType) {
+      // Image scan mode
+      result = await model.generateContent([
+        {
+          inlineData: {
+            data: body.image,        // base64 string (no data: prefix)
+            mimeType: body.mimeType, // e.g. 'image/jpeg'
+          },
+        },
+        'Identify all food items visible in this image and calculate their nutritional content. Estimate portion sizes from the image.',
+      ])
+    } else if (body.description && typeof body.description === 'string') {
+      // Text mode
+      result = await model.generateContent(`Calculate macros for: ${body.description}`)
+    } else {
+      return NextResponse.json({ error: 'Provide either description or image' }, { status: 400 })
     }
 
+    const raw = result.response.text().trim()
+    const parsed = roundParsed(extractJSON(raw))
     return NextResponse.json(parsed)
   } catch (error) {
-    console.error('parse-food error:', error)
-    return NextResponse.json({ error: 'Failed to parse food description' }, { status: 500 })
+    const message = error instanceof Error ? error.message : String(error)
+    console.error('parse-food error:', message)
+    return NextResponse.json({ error: 'Failed to analyse food', detail: message }, { status: 500 })
   }
 }
